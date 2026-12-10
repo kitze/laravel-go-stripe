@@ -6,6 +6,7 @@ package stripe
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -27,6 +28,8 @@ const (
 	MinWebhookTolerance = 1 * time.Second
 	// MaxWebhookTolerance is the largest allowed replay window.
 	MaxWebhookTolerance = 3600 * time.Second
+	// DefaultWebhookDedupTTL is the default event deduplication retention window (24h).
+	DefaultWebhookDedupTTL = 24 * time.Hour
 	// DefaultMaxWebhookBodyBytes caps incoming webhook bodies at 4 MiB.
 	DefaultMaxWebhookBodyBytes int64 = 4 << 20
 )
@@ -49,6 +52,16 @@ type Config struct {
 	// WebhookTolerance sets the maximum age/skew for Stripe-Signature timestamps.
 	// Defaults to DefaultWebhookTolerance (300s).
 	WebhookTolerance time.Duration
+	// WebhookDedupTTL sets how long verified event IDs are remembered by DedupStore.
+	// Defaults to DefaultWebhookDedupTTL (24h) and is clamped to at least 2*WebhookTolerance+1s.
+	WebhookDedupTTL time.Duration
+	// DedupStore atomically deduplicates deliveries by ev.ID. Defaults to an in-memory
+	// store in NewWebhookHandler / NewHTTPWebhookHandler / Package.Register. Multi-replica
+	// deployments should provide a shared Redis or Postgres DedupStore.
+	DedupStore DedupStore
+	// ExpectedLivemode optionally rejects webhooks whose event livemode does not match
+	// (e.g. set to new(true) in production to reject test-mode events).
+	ExpectedLivemode *bool
 	// MaxWebhookBodyBytes limits webhook request body size. Defaults to 4 MiB.
 	MaxWebhookBodyBytes int64
 	// APIVersion optionally sends the Stripe-Version header on every API request.
@@ -82,6 +95,26 @@ func (c Config) EffectiveTolerance() (time.Duration, error) {
 		return 0, fmt.Errorf("stripe: webhook tolerance %v must be between %v and %v", tol, MinWebhookTolerance, MaxWebhookTolerance)
 	}
 	return tol, nil
+}
+
+// EffectiveDedupTTL returns the webhook deduplication TTL clamped to at least
+// the full replay tolerance window (2*tolerance + 1s).
+func (c Config) EffectiveDedupTTL() time.Duration {
+	ttl := c.WebhookDedupTTL
+	if ttl <= 0 {
+		ttl = DefaultWebhookDedupTTL
+	}
+	if tol, err := c.EffectiveTolerance(); err == nil {
+		minTTL := 2*tol + time.Second
+		if ttl < minTTL {
+			ttl = minTTL
+		}
+	}
+	const maxTTL = time.Duration(math.MaxInt64)
+	if ttl > maxTTL {
+		ttl = maxTTL
+	}
+	return ttl
 }
 
 // EffectiveMaxWebhookBodyBytes returns the configured body byte cap or default.
@@ -139,6 +172,7 @@ type Package struct {
 	configure []func(*Config)
 	cfg       Config
 	client    *Client
+	dedup     DedupStore
 }
 
 // New creates a new Stripe Laravel for Go package.
@@ -165,6 +199,14 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		disabled = !env.Bool("STRIPE_ENABLED", true)
 	}
 
+	var expectedLivemode *bool
+	if rawLive := strings.TrimSpace(env.String("STRIPE_EXPECTED_LIVEMODE", "")); rawLive != "" {
+		v := env.Bool("STRIPE_EXPECTED_LIVEMODE", false)
+		expectedLivemode = &v
+	}
+
+	dedupSecs := env.Int("STRIPE_WEBHOOK_DEDUP_TTL_SECONDS", int(DefaultWebhookDedupTTL/time.Second))
+
 	cfg := Config{
 		Disabled:         disabled,
 		SecretKey:        strings.TrimSpace(env.String("STRIPE_SECRET_KEY", "")),
@@ -173,6 +215,8 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		WebhookSecrets:   extraSecrets,
 		WebhookPath:      env.String("STRIPE_WEBHOOK_PATH", DefaultWebhookPath),
 		WebhookTolerance: time.Duration(tolSecs) * time.Second,
+		WebhookDedupTTL:  time.Duration(dedupSecs) * time.Second,
+		ExpectedLivemode: expectedLivemode,
 		APIVersion:       strings.TrimSpace(env.String("STRIPE_API_VERSION", "")),
 		APIBaseURL:       strings.TrimSpace(env.String("STRIPE_API_BASE_URL", "")),
 	}
@@ -189,6 +233,13 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	webhookPath, err := cfg.NormalizedWebhookPath()
 	if err != nil {
 		return err
+	}
+
+	if cfg.DedupStore != nil {
+		p.dedup = cfg.DedupStore
+	} else {
+		p.dedup = NewMemoryDedupStore()
+		cfg.DedupStore = p.dedup
 	}
 
 	p.cfg = cfg

@@ -954,3 +954,104 @@ func TestStripeConcurrencyRace(t *testing.T) {
 		t.Fatalf("received = %d, want %d", received.Load(), workers)
 	}
 }
+
+func TestStripeWebhookDedupMethodCheckAndExpectedLivemode(t *testing.T) {
+	t.Parallel()
+
+	secret := "whsec_dedup_livemode_secret"
+	now := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+
+	// 1. NewWebhookHandler rejects non-POST with 405 Method Not Allowed + Allow: POST.
+	h := stripe.NewWebhookHandler(stripe.Config{
+		WebhookSecret: secret,
+		Now:           func() time.Time { return now },
+	}, nil)
+	getReq := web.NewRequest(httptest.NewRequest(http.MethodGet, "/webhooks/stripe", nil))
+	getRes := h(getReq)
+	if getRes.Status != http.StatusMethodNotAllowed || getRes.Header.Get("Allow") != http.MethodPost {
+		t.Fatalf("NewWebhookHandler GET = status %d allow=%q, want 405 POST", getRes.Status, getRes.Header.Get("Allow"))
+	}
+
+	// 2. ExpectedLivemode rejects mismatched livemode before invoking callback or claiming dedup.
+	wantLive := true
+	var calls atomic.Int32
+	dedup := stripe.NewMemoryDedupStore()
+	liveCfg := stripe.Config{
+		WebhookSecret:    secret,
+		Now:              func() time.Time { return now },
+		DedupStore:       dedup,
+		ExpectedLivemode: &wantLive,
+	}
+	testBody := []byte(`{"id":"evt_mode_1","livemode":false,"type":"invoice.paid","data":{"object":{"id":"in_1","amount_paid":500,"currency":"usd"}}}`)
+	testReq := httptest.NewRequest(http.MethodPost, "/webhooks/stripe", bytes.NewReader(testBody))
+	testReq.Header.Set(stripe.SignatureHeader, stripe.SignWebhookHeader(secret, now, testBody))
+	if _, _, err := stripe.ProcessWebhookRequest(context.Background(), liveCfg, testReq, func(context.Context, *stripe.Event) error {
+		calls.Add(1)
+		return nil
+	}); !errors.Is(err, stripe.ErrWebhookLivemodeMismatch) {
+		t.Fatalf("expected ErrWebhookLivemodeMismatch for test event in live mode, got %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("callback invoked on mismatched livemode: %d", calls.Load())
+	}
+
+	// 3. Matching livemode + DedupStore suppresses duplicate ev.ID deliveries, releases on error/panic, and returns 503 for concurrent in-flight duplicates.
+	liveBody := []byte(`{"id":"evt_dedup_1","livemode":true,"type":"invoice.paid","data":{"object":{"id":"in_2","amount_paid":1500,"currency":"usd"}}}`)
+	makeReq := func(payload []byte) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/stripe", bytes.NewReader(payload))
+		req.Header.Set(stripe.SignatureHeader, stripe.SignWebhookHeader(secret, now, payload))
+		return req
+	}
+
+	// First attempt fails -> dedup claim released so retry runs.
+	failErr := errors.New("transient db error")
+	if _, _, err := stripe.ProcessWebhookRequest(context.Background(), liveCfg, makeReq(liveBody), func(context.Context, *stripe.Event) error {
+		calls.Add(1)
+		return failErr
+	}); !errors.Is(err, failErr) {
+		t.Fatalf("expected transient error, got %v", err)
+	}
+
+	// Retry succeeds.
+	status, payload, err := stripe.ProcessWebhookRequest(context.Background(), liveCfg, makeReq(liveBody), func(context.Context, *stripe.Event) error {
+		calls.Add(1)
+		return nil
+	})
+	if err != nil || status != http.StatusOK || payload["duplicate"] != nil {
+		t.Fatalf("retry delivery = (%d, %v, %v)", status, payload, err)
+	}
+
+	// Subsequent replay returns 200 duplicate:true without calling callback again.
+	status, payload, err = stripe.ProcessWebhookRequest(context.Background(), liveCfg, makeReq(liveBody), func(context.Context, *stripe.Event) error {
+		calls.Add(1)
+		return nil
+	})
+	if err != nil || status != http.StatusOK || payload["duplicate"] != true {
+		t.Fatalf("duplicate delivery = (%d, %v, %v)", status, payload, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 callback invocations (1 failed + 1 succeeded), got %d", calls.Load())
+	}
+
+	// Concurrent in-flight delivery receives ErrWebhookInProgress (503).
+	raceBody := []byte(`{"id":"evt_dedup_race","livemode":true,"type":"invoice.paid","data":{"object":{"id":"in_3","amount_paid":900,"currency":"usd"}}}`)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := stripe.ProcessWebhookRequest(context.Background(), liveCfg, makeReq(raceBody), func(context.Context, *stripe.Event) error {
+			close(entered)
+			<-release
+			return nil
+		})
+		done <- err
+	}()
+	<-entered
+	if _, _, err := stripe.ProcessWebhookRequest(context.Background(), liveCfg, makeReq(raceBody), nil); !errors.Is(err, stripe.ErrWebhookInProgress) {
+		t.Fatalf("concurrent duplicate = %v, want ErrWebhookInProgress", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("in-flight delivery failed: %v", err)
+	}
+}

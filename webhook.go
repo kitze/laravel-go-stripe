@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.laravel.com/web"
@@ -39,7 +40,63 @@ var (
 	ErrWebhookInvalidSignature   = WebhookError{Code: http.StatusUnauthorized, Message: "Stripe webhook signature verification failed."}
 	ErrWebhookInvalidPayload     = WebhookError{Code: http.StatusBadRequest, Message: "Stripe webhook payload is not valid JSON."}
 	ErrWebhookPayloadTooLarge    = WebhookError{Code: http.StatusRequestEntityTooLarge, Message: "Stripe webhook payload exceeds maximum allowed size."}
+	ErrWebhookMethodNotAllowed   = WebhookError{Code: http.StatusMethodNotAllowed, Message: "Method not allowed."}
+	ErrWebhookLivemodeMismatch   = WebhookError{Code: http.StatusBadRequest, Message: "Stripe webhook livemode does not match expected environment."}
+	ErrWebhookInProgress         = WebhookError{Code: http.StatusServiceUnavailable, Message: "Stripe webhook delivery is currently in progress."}
 )
+
+// DedupStore atomically claims Stripe event IDs to suppress duplicate deliveries.
+// Multi-replica deployments must provide a shared store (e.g. Redis or Postgres);
+// MemoryDedupStore is process-local.
+type DedupStore interface {
+	// Claim returns true if key was newly claimed, or false if already claimed.
+	Claim(ctx context.Context, key string, ttl time.Duration) (bool, error)
+	// Release deletes key so a failed handler delivery can be retried.
+	Release(ctx context.Context, key string) error
+}
+
+// MemoryDedupStore is a thread-safe, process-local in-memory DedupStore with TTL eviction.
+type MemoryDedupStore struct {
+	mu        sync.Mutex
+	entries   map[string]time.Time
+	lastSweep time.Time
+}
+
+// NewMemoryDedupStore creates an in-memory webhook deduplication store.
+func NewMemoryDedupStore() *MemoryDedupStore {
+	return &MemoryDedupStore{entries: make(map[string]time.Time)}
+}
+
+// Claim atomically claims key for ttl if not already active.
+func (s *MemoryDedupStore) Claim(_ context.Context, key string, ttl time.Duration) (bool, error) {
+	now := time.Now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.entries == nil {
+		s.entries = make(map[string]time.Time)
+	}
+	if len(s.entries) > 0 && (s.lastSweep.IsZero() || now.Sub(s.lastSweep) >= time.Minute) {
+		for k, exp := range s.entries {
+			if !now.Before(exp) {
+				delete(s.entries, k)
+			}
+		}
+		s.lastSweep = now
+	}
+	if exp, exists := s.entries[key]; exists && now.Before(exp) {
+		return false, nil
+	}
+	s.entries[key] = now.Add(ttl)
+	return true, nil
+}
+
+// Release removes key so a failed delivery can be retried.
+func (s *MemoryDedupStore) Release(_ context.Context, key string) error {
+	s.mu.Lock()
+	delete(s.entries, key)
+	s.mu.Unlock()
+	return nil
+}
 
 // EventRequest captures the request metadata attached to a Stripe Event.
 type EventRequest struct {
@@ -371,6 +428,9 @@ func ProcessWebhookRequest(
 	if cfg.Disabled {
 		return 0, nil, ErrWebhookDisabled
 	}
+	if r != nil && r.Method != "" && r.Method != http.MethodPost {
+		return 0, nil, ErrWebhookMethodNotAllowed
+	}
 	secrets := cfg.EffectiveWebhookSecrets()
 	if len(secrets) == 0 {
 		return 0, nil, ErrWebhookUnconfigured
@@ -405,11 +465,66 @@ func ProcessWebhookRequest(
 	}
 	ev.SignatureTime = ts
 
+	if cfg.ExpectedLivemode != nil && ev.Livemode != *cfg.ExpectedLivemode {
+		return 0, nil, ErrWebhookLivemodeMismatch
+	}
+
+	completed := false
+	dedup := cfg.DedupStore
+	eventID := strings.TrimSpace(ev.ID)
+	if dedup != nil && eventID != "" {
+		dedupKey := "stripe:webhook:" + eventID
+		inflightKey := dedupKey + ":inflight"
+		dedupTTL := cfg.EffectiveDedupTTL()
+
+		releaseKey := func(key string) {
+			baseCtx := ctx
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			relCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+			defer cancel()
+			_ = dedup.Release(relCtx, key)
+		}
+
+		inflightTTL := min(dedupTTL, 5*time.Minute)
+		if inflightTTL < time.Second {
+			inflightTTL = time.Second
+		}
+		inflightClaimed, err := dedup.Claim(ctx, inflightKey, inflightTTL)
+		if err != nil {
+			return 0, nil, err
+		}
+		if !inflightClaimed {
+			return 0, nil, ErrWebhookInProgress
+		}
+		defer releaseKey(inflightKey)
+
+		claimed, err := dedup.Claim(ctx, dedupKey, dedupTTL)
+		if err != nil {
+			return 0, nil, err
+		}
+		if !claimed {
+			return http.StatusOK, map[string]any{
+				"received":  true,
+				"duplicate": true,
+				"event_id":  ev.ID,
+				"type":      ev.Type,
+			}, nil
+		}
+		defer func() {
+			if !completed {
+				releaseKey(dedupKey)
+			}
+		}()
+	}
+
 	if onEvent != nil {
 		if err := onEvent(ctx, ev); err != nil {
 			return 0, nil, err
 		}
 	}
+	completed = true
 
 	return http.StatusOK, map[string]any{
 		"received": true,
@@ -420,14 +535,27 @@ func ProcessWebhookRequest(
 
 // NewWebhookHandler creates a Laravel web.Handler for Stripe webhooks.
 func NewWebhookHandler(cfg Config, onEvent WebhookCallback) web.Handler {
+	if cfg.DedupStore == nil {
+		cfg.DedupStore = NewMemoryDedupStore()
+	}
 	return func(r *web.Request) *web.Response {
+		if r.Method != http.MethodPost {
+			return web.JSON(map[string]any{"received": false, "error": ErrWebhookMethodNotAllowed.Message}).
+				WithStatus(http.StatusMethodNotAllowed).
+				WithHeader("Allow", http.MethodPost).
+				WithHeader("Cache-Control", "no-store")
+		}
 		status, payload, err := ProcessWebhookRequest(r.Context(), cfg, r.Request, onEvent)
 		if err != nil {
 			var we WebhookError
 			if errors.As(err, &we) {
-				return web.JSON(map[string]any{"received": false, "error": we.Message}).
+				res := web.JSON(map[string]any{"received": false, "error": we.Message}).
 					WithStatus(we.Code).
 					WithHeader("Cache-Control", "no-store")
+				if we.Code == http.StatusMethodNotAllowed {
+					res = res.WithHeader("Allow", http.MethodPost)
+				}
+				return res
 			}
 			return web.Fail(err)
 		}
@@ -439,6 +567,9 @@ func NewWebhookHandler(cfg Config, onEvent WebhookCallback) web.Handler {
 
 // NewHTTPWebhookHandler creates a standard net/http Handler for Stripe webhooks.
 func NewHTTPWebhookHandler(cfg Config, onEvent WebhookCallback) http.Handler {
+	if cfg.DedupStore == nil {
+		cfg.DedupStore = NewMemoryDedupStore()
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
