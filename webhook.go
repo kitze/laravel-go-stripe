@@ -1,8 +1,10 @@
 package stripe
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -55,38 +57,84 @@ type DedupStore interface {
 	Release(ctx context.Context, key string) error
 }
 
-// MemoryDedupStore is a thread-safe, process-local in-memory DedupStore with TTL eviction.
+// DedupStatus reports the result of acquiring a webhook processing lease.
+type DedupStatus int
+
+const (
+	// DedupAcquired means this worker acquired an exclusive processing lease.
+	DedupAcquired DedupStatus = iota
+	// DedupInProgress means another worker currently holds an unexpired processing lease.
+	DedupInProgress
+	// DedupCompleted means this event was already processed to completion.
+	DedupCompleted
+)
+
+// LeaseDedupStore is an optional extension of DedupStore that separates temporary
+// processing leases (with ownership tokens and renewal) from durable completion markers.
+// Implementations must enforce ownership checks on RenewLease, CompleteLease, and ReleaseLease
+// so an expired worker can never overwrite or delete a newer worker's lease.
+type LeaseDedupStore interface {
+	DedupStore
+	AcquireLease(ctx context.Context, key, owner string, ttl time.Duration) (DedupStatus, error)
+	RenewLease(ctx context.Context, key, owner string, ttl time.Duration) (bool, error)
+	CompleteLease(ctx context.Context, key, owner string, completedTTL time.Duration) (bool, error)
+	ReleaseLease(ctx context.Context, key, owner string) error
+}
+
+type memoryDedupEntry struct {
+	expiresAt time.Time
+	owner     string
+	completed bool
+}
+
+// MemoryDedupStore is a thread-safe, process-local in-memory DedupStore and LeaseDedupStore
+// with TTL eviction and an optional injectable clock.
 type MemoryDedupStore struct {
+	// Now optionally overrides the clock for deterministic lease/TTL tests.
+	Now func() time.Time
+
 	mu        sync.Mutex
-	entries   map[string]time.Time
+	entries   map[string]memoryDedupEntry
 	lastSweep time.Time
 }
 
 // NewMemoryDedupStore creates an in-memory webhook deduplication store.
 func NewMemoryDedupStore() *MemoryDedupStore {
-	return &MemoryDedupStore{entries: make(map[string]time.Time)}
+	return &MemoryDedupStore{entries: make(map[string]memoryDedupEntry)}
 }
 
-// Claim atomically claims key for ttl if not already active.
-func (s *MemoryDedupStore) Claim(_ context.Context, key string, ttl time.Duration) (bool, error) {
-	now := time.Now().UTC()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *MemoryDedupStore) nowUTC() time.Time {
+	if s.Now != nil {
+		return s.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *MemoryDedupStore) sweepLocked(now time.Time) {
 	if s.entries == nil {
-		s.entries = make(map[string]time.Time)
+		s.entries = make(map[string]memoryDedupEntry)
+		return
 	}
 	if len(s.entries) > 0 && (s.lastSweep.IsZero() || now.Sub(s.lastSweep) >= time.Minute) {
-		for k, exp := range s.entries {
-			if !now.Before(exp) {
+		for k, ent := range s.entries {
+			if !now.Before(ent.expiresAt) {
 				delete(s.entries, k)
 			}
 		}
 		s.lastSweep = now
 	}
-	if exp, exists := s.entries[key]; exists && now.Before(exp) {
+}
+
+// Claim atomically claims key for ttl if not already active.
+func (s *MemoryDedupStore) Claim(_ context.Context, key string, ttl time.Duration) (bool, error) {
+	now := s.nowUTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sweepLocked(now)
+	if ent, exists := s.entries[key]; exists && now.Before(ent.expiresAt) {
 		return false, nil
 	}
-	s.entries[key] = now.Add(ttl)
+	s.entries[key] = memoryDedupEntry{expiresAt: now.Add(ttl), completed: true}
 	return true, nil
 }
 
@@ -95,6 +143,66 @@ func (s *MemoryDedupStore) Release(_ context.Context, key string) error {
 	s.mu.Lock()
 	delete(s.entries, key)
 	s.mu.Unlock()
+	return nil
+}
+
+// AcquireLease atomically acquires a processing lease unless the key is already leased or completed.
+func (s *MemoryDedupStore) AcquireLease(_ context.Context, key, owner string, ttl time.Duration) (DedupStatus, error) {
+	now := s.nowUTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sweepLocked(now)
+	if ent, exists := s.entries[key]; exists && now.Before(ent.expiresAt) {
+		if ent.completed {
+			return DedupCompleted, nil
+		}
+		return DedupInProgress, nil
+	}
+	s.entries[key] = memoryDedupEntry{
+		expiresAt: now.Add(ttl),
+		owner:     owner,
+		completed: false,
+	}
+	return DedupAcquired, nil
+}
+
+// RenewLease extends the lease ttl only if key is still leased by owner and unexpired.
+func (s *MemoryDedupStore) RenewLease(_ context.Context, key, owner string, ttl time.Duration) (bool, error) {
+	now := s.nowUTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ent, exists := s.entries[key]
+	if !exists || ent.completed || ent.owner != owner || !now.Before(ent.expiresAt) {
+		return false, nil
+	}
+	ent.expiresAt = now.Add(ttl)
+	s.entries[key] = ent
+	return true, nil
+}
+
+// CompleteLease transitions a lease held by owner into a completed marker for completedTTL.
+func (s *MemoryDedupStore) CompleteLease(_ context.Context, key, owner string, completedTTL time.Duration) (bool, error) {
+	now := s.nowUTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ent, exists := s.entries[key]
+	if !exists || ent.completed || ent.owner != owner || !now.Before(ent.expiresAt) {
+		return false, nil
+	}
+	s.entries[key] = memoryDedupEntry{
+		expiresAt: now.Add(completedTTL),
+		completed: true,
+	}
+	return true, nil
+}
+
+// ReleaseLease releases a lease only if key is still leased by owner (never deleting another owner's lease or completion).
+func (s *MemoryDedupStore) ReleaseLease(_ context.Context, key, owner string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ent, exists := s.entries[key]; exists && !ent.completed && ent.owner == owner {
+		delete(s.entries, key)
+	}
 	return nil
 }
 
@@ -139,10 +247,14 @@ type Event struct {
 
 // DecodeObject unmarshals Event.Data.Object into any custom destination struct.
 func (e *Event) DecodeObject(dst any) error {
-	if e == nil || len(e.Data.Object) == 0 {
+	if e == nil {
 		return ErrWebhookInvalidPayload
 	}
-	return json.Unmarshal(e.Data.Object, dst)
+	raw := bytes.TrimSpace(e.Data.Object)
+	if len(raw) == 0 || raw[0] != '{' {
+		return ErrWebhookInvalidPayload
+	}
+	return json.Unmarshal(raw, dst)
 }
 
 // WebhookCallback handles a verified Stripe webhook event.
@@ -344,7 +456,8 @@ func ParseEvent(body []byte) (*Event, error) {
 	if err := json.Unmarshal(body, &ev); err != nil {
 		return nil, ErrWebhookInvalidPayload
 	}
-	if strings.TrimSpace(ev.Type) == "" || len(ev.Data.Object) == 0 {
+	rawObj := bytes.TrimSpace(ev.Data.Object)
+	if strings.TrimSpace(ev.Type) == "" || len(rawObj) == 0 || rawObj[0] != '{' {
 		return nil, ErrWebhookInvalidPayload
 	}
 	ev.Raw = append(json.RawMessage(nil), body...)
@@ -352,69 +465,94 @@ func ParseEvent(body []byte) (*Event, error) {
 	switch {
 	case strings.HasPrefix(ev.Type, "checkout.session."):
 		var s CheckoutSession
-		if err := json.Unmarshal(ev.Data.Object, &s); err != nil {
+		if err := json.Unmarshal(rawObj, &s); err != nil || strings.TrimSpace(s.ID) == "" {
 			return nil, ErrWebhookInvalidPayload
 		}
 		ev.CheckoutSession = &s
 
 	case strings.HasPrefix(ev.Type, "invoice."):
 		var inv Invoice
-		if err := json.Unmarshal(ev.Data.Object, &inv); err != nil {
+		if err := json.Unmarshal(rawObj, &inv); err != nil {
+			return nil, ErrWebhookInvalidPayload
+		}
+		if ev.Type != "invoice.upcoming" && strings.TrimSpace(inv.ID) == "" {
 			return nil, ErrWebhookInvalidPayload
 		}
 		ev.Invoice = &inv
 
 	case strings.HasPrefix(ev.Type, "customer.subscription."):
 		var sub Subscription
-		if err := json.Unmarshal(ev.Data.Object, &sub); err != nil {
+		if err := json.Unmarshal(rawObj, &sub); err != nil || strings.TrimSpace(sub.ID) == "" {
 			return nil, ErrWebhookInvalidPayload
 		}
 		ev.Subscription = &sub
 
 	case strings.HasPrefix(ev.Type, "charge.dispute."):
 		var disp Dispute
-		if err := json.Unmarshal(ev.Data.Object, &disp); err != nil {
+		if err := json.Unmarshal(rawObj, &disp); err != nil || strings.TrimSpace(disp.ID) == "" {
 			return nil, ErrWebhookInvalidPayload
 		}
 		ev.Dispute = &disp
 
 	case strings.HasPrefix(ev.Type, "charge.refund."):
 		var ref Refund
-		if err := json.Unmarshal(ev.Data.Object, &ref); err != nil {
+		if err := json.Unmarshal(rawObj, &ref); err != nil || strings.TrimSpace(ref.ID) == "" {
 			return nil, ErrWebhookInvalidPayload
 		}
 		ev.Refund = &ref
 
 	case strings.HasPrefix(ev.Type, "charge."):
 		var ch Charge
-		if err := json.Unmarshal(ev.Data.Object, &ch); err != nil {
+		if err := json.Unmarshal(rawObj, &ch); err != nil || strings.TrimSpace(ch.ID) == "" {
 			return nil, ErrWebhookInvalidPayload
 		}
 		ev.Charge = &ch
 
 	case strings.HasPrefix(ev.Type, "payment_intent."):
 		var pi PaymentIntent
-		if err := json.Unmarshal(ev.Data.Object, &pi); err != nil {
+		if err := json.Unmarshal(rawObj, &pi); err != nil || strings.TrimSpace(pi.ID) == "" {
 			return nil, ErrWebhookInvalidPayload
 		}
 		ev.PaymentIntent = &pi
 
 	case strings.HasPrefix(ev.Type, "refund."):
 		var ref Refund
-		if err := json.Unmarshal(ev.Data.Object, &ref); err != nil {
+		if err := json.Unmarshal(rawObj, &ref); err != nil || strings.TrimSpace(ref.ID) == "" {
 			return nil, ErrWebhookInvalidPayload
 		}
 		ev.Refund = &ref
 
-	case strings.HasPrefix(ev.Type, "customer."):
+	case ev.Type == "customer.created" || ev.Type == "customer.updated" || ev.Type == "customer.deleted":
 		var cust Customer
-		if err := json.Unmarshal(ev.Data.Object, &cust); err != nil {
+		if err := json.Unmarshal(rawObj, &cust); err != nil || strings.TrimSpace(cust.ID) == "" {
 			return nil, ErrWebhookInvalidPayload
 		}
 		ev.Customer = &cust
 	}
 
 	return &ev, nil
+}
+
+func newLeaseOwnerToken() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+func dedupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+}
+
+func reportDedupError(ctx context.Context, cfg Config, eventID string, err error) {
+	if err != nil && cfg.OnDedupError != nil {
+		cfg.OnDedupError(ctx, eventID, err)
+	}
 }
 
 // ProcessWebhookRequest validates, verifies, parses, and dispatches a Stripe
@@ -428,7 +566,10 @@ func ProcessWebhookRequest(
 	if cfg.Disabled {
 		return 0, nil, ErrWebhookDisabled
 	}
-	if r != nil && r.Method != "" && r.Method != http.MethodPost {
+	if r == nil {
+		return 0, nil, ErrWebhookInvalidPayload
+	}
+	if r.Method != "" && r.Method != http.MethodPost {
 		return 0, nil, ErrWebhookMethodNotAllowed
 	}
 	secrets := cfg.EffectiveWebhookSecrets()
@@ -443,6 +584,9 @@ func ProcessWebhookRequest(
 	sigHeader := strings.TrimSpace(r.Header.Get(SignatureHeader))
 	if sigHeader == "" {
 		return 0, nil, ErrWebhookMissingSignature
+	}
+	if r.Body == nil {
+		return 0, nil, ErrWebhookInvalidPayload
 	}
 
 	maxBytes := cfg.EffectiveMaxWebhookBodyBytes()
@@ -469,62 +613,150 @@ func ProcessWebhookRequest(
 		return 0, nil, ErrWebhookLivemodeMismatch
 	}
 
-	completed := false
 	dedup := cfg.DedupStore
 	eventID := strings.TrimSpace(ev.ID)
-	if dedup != nil && eventID != "" {
-		dedupKey := "stripe:webhook:" + eventID
-		inflightKey := dedupKey + ":inflight"
-		dedupTTL := cfg.EffectiveDedupTTL()
-
-		releaseKey := func(key string) {
-			baseCtx := ctx
-			if baseCtx == nil {
-				baseCtx = context.Background()
+	if dedup == nil || eventID == "" {
+		if onEvent != nil {
+			if err := onEvent(ctx, ev); err != nil {
+				return 0, nil, err
 			}
-			relCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
-			defer cancel()
-			_ = dedup.Release(relCtx, key)
 		}
+		return http.StatusOK, map[string]any{
+			"received": true,
+			"event_id": ev.ID,
+			"type":     ev.Type,
+		}, nil
+	}
 
-		inflightTTL := min(dedupTTL, 5*time.Minute)
-		if inflightTTL < time.Second {
-			inflightTTL = time.Second
-		}
-		inflightClaimed, err := dedup.Claim(ctx, inflightKey, inflightTTL)
-		if err != nil {
-			return 0, nil, err
-		}
-		if !inflightClaimed {
-			return 0, nil, ErrWebhookInProgress
-		}
-		defer releaseKey(inflightKey)
+	dedupKey := "stripe:webhook:" + eventID
+	if ns := strings.TrimSpace(cfg.DedupNamespace); ns != "" {
+		dedupKey = "stripe:webhook:" + ns + ":" + eventID
+	}
+	dedupTTL := cfg.EffectiveDedupTTL()
+	leaseTTL := cfg.effectiveLeaseTTL()
 
-		claimed, err := dedup.Claim(ctx, dedupKey, dedupTTL)
-		if err != nil {
-			return 0, nil, err
-		}
-		if !claimed {
-			return http.StatusOK, map[string]any{
-				"received":  true,
-				"duplicate": true,
-				"event_id":  ev.ID,
-				"type":      ev.Type,
-			}, nil
-		}
-		defer func() {
-			if !completed {
-				releaseKey(dedupKey)
+	if leaseStore, ok := dedup.(LeaseDedupStore); ok {
+		return processWithLeaseStore(ctx, cfg, leaseStore, dedupKey, eventID, leaseTTL, dedupTTL, ev, onEvent)
+	}
+	return processWithLegacyDedupStore(ctx, cfg, dedup, dedupKey, eventID, leaseTTL, dedupTTL, ev, onEvent)
+}
+
+func processWithLeaseStore(
+	ctx context.Context,
+	cfg Config,
+	store LeaseDedupStore,
+	dedupKey string,
+	eventID string,
+	leaseTTL time.Duration,
+	dedupTTL time.Duration,
+	ev *Event,
+	onEvent WebhookCallback,
+) (int, map[string]any, error) {
+	owner, err := newLeaseOwnerToken()
+	if err != nil {
+		return 0, nil, err
+	}
+
+	status, err := store.AcquireLease(ctx, dedupKey, owner, leaseTTL)
+	if err != nil {
+		return 0, nil, err
+	}
+	switch status {
+	case DedupCompleted:
+		return http.StatusOK, map[string]any{
+			"received":  true,
+			"duplicate": true,
+			"event_id":  ev.ID,
+			"type":      ev.Type,
+		}, nil
+	case DedupInProgress:
+		return 0, nil, ErrWebhookInProgress
+	}
+
+	// Periodically renew lease while onEvent runs (when leaseTTL is long enough for ticking).
+	stopRenew := make(chan struct{})
+	var renewWG sync.WaitGroup
+	renewInterval := leaseTTL / 3
+	if renewInterval > time.Minute {
+		renewInterval = time.Minute
+	}
+	if renewInterval >= 10*time.Millisecond {
+		renewWG.Add(1)
+		go func() {
+			defer renewWG.Done()
+			ticker := time.NewTicker(renewInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopRenew:
+					return
+				case <-ticker.C:
+					rCtx, cancel := dedupContext(ctx)
+					ok, renewErr := store.RenewLease(rCtx, dedupKey, owner, leaseTTL)
+					cancel()
+					if renewErr != nil {
+						reportDedupError(ctx, cfg, eventID, renewErr)
+					}
+					if !ok && renewErr == nil {
+						return
+					}
+				}
 			}
 		}()
 	}
 
-	if onEvent != nil {
-		if err := onEvent(ctx, ev); err != nil {
-			return 0, nil, err
+	stopRenewer := func() {
+		select {
+		case <-stopRenew:
+		default:
+			close(stopRenew)
 		}
+		renewWG.Wait()
 	}
-	completed = true
+
+	finishedNormally := false
+	defer func() {
+		stopRenewer()
+		if !finishedNormally {
+			relCtx, cancel := dedupContext(ctx)
+			defer cancel()
+			if relErr := store.ReleaseLease(relCtx, dedupKey, owner); relErr != nil {
+				reportDedupError(ctx, cfg, eventID, relErr)
+			}
+		}
+	}()
+
+	var cbErr error
+	if onEvent != nil {
+		cbErr = onEvent(ctx, ev)
+	}
+	stopRenewer()
+
+	if cbErr != nil {
+		finishedNormally = true
+		relCtx, cancel := dedupContext(ctx)
+		relErr := store.ReleaseLease(relCtx, dedupKey, owner)
+		cancel()
+		if relErr != nil {
+			reportDedupError(ctx, cfg, eventID, relErr)
+			return 0, nil, errors.Join(cbErr, relErr)
+		}
+		return 0, nil, cbErr
+	}
+
+	finishedNormally = true
+	compCtx, cancel := dedupContext(ctx)
+	completedOK, compErr := store.CompleteLease(compCtx, dedupKey, owner, dedupTTL)
+	cancel()
+	if compErr != nil {
+		reportDedupError(ctx, cfg, eventID, compErr)
+		return 0, nil, compErr
+	}
+	if !completedOK {
+		lostErr := fmt.Errorf("%w: processing lease expired before completion", ErrWebhookInProgress)
+		reportDedupError(ctx, cfg, eventID, lostErr)
+		return 0, nil, lostErr
+	}
 
 	return http.StatusOK, map[string]any{
 		"received": true,
@@ -533,8 +765,111 @@ func ProcessWebhookRequest(
 	}, nil
 }
 
+func processWithLegacyDedupStore(
+	ctx context.Context,
+	cfg Config,
+	dedup DedupStore,
+	dedupKey string,
+	eventID string,
+	leaseTTL time.Duration,
+	dedupTTL time.Duration,
+	ev *Event,
+	onEvent WebhookCallback,
+) (int, map[string]any, error) {
+	inflightKey := dedupKey + ":inflight"
+	inflightClaimed, err := dedup.Claim(ctx, inflightKey, leaseTTL)
+	if err != nil {
+		return 0, nil, err
+	}
+	if !inflightClaimed {
+		return 0, nil, ErrWebhookInProgress
+	}
+
+	releaseKey := func(key string) error {
+		relCtx, cancel := dedupContext(ctx)
+		defer cancel()
+		return dedup.Release(relCtx, key)
+	}
+
+	releasedInflight := false
+	defer func() {
+		if !releasedInflight {
+			if relErr := releaseKey(inflightKey); relErr != nil {
+				reportDedupError(ctx, cfg, eventID, relErr)
+			}
+		}
+	}()
+
+	// Probe completion marker using a short TTL without leaving a long-lived claim during onEvent.
+	// If the process crashes while onEvent runs, dedupKey is absent so Stripe retries cleanly.
+	probeTTL := min(leaseTTL, 5*time.Second)
+	if probeTTL < time.Second {
+		probeTTL = time.Second
+	}
+	probeClaimed, err := dedup.Claim(ctx, dedupKey, probeTTL)
+	if err != nil {
+		return 0, nil, err
+	}
+	if !probeClaimed {
+		releasedInflight = true
+		if relErr := releaseKey(inflightKey); relErr != nil {
+			reportDedupError(ctx, cfg, eventID, relErr)
+		}
+		return http.StatusOK, map[string]any{
+			"received":  true,
+			"duplicate": true,
+			"event_id":  ev.ID,
+			"type":      ev.Type,
+		}, nil
+	}
+	if relErr := releaseKey(dedupKey); relErr != nil {
+		reportDedupError(ctx, cfg, eventID, relErr)
+		return 0, nil, relErr
+	}
+
+	if onEvent != nil {
+		if cbErr := onEvent(ctx, ev); cbErr != nil {
+			releasedInflight = true
+			if relErr := releaseKey(inflightKey); relErr != nil {
+				reportDedupError(ctx, cfg, eventID, relErr)
+				return 0, nil, errors.Join(cbErr, relErr)
+			}
+			return 0, nil, cbErr
+		}
+	}
+
+	// Mark event completed ONLY after onEvent succeeds.
+	if _, claimErr := dedup.Claim(ctx, dedupKey, dedupTTL); claimErr != nil {
+		reportDedupError(ctx, cfg, eventID, claimErr)
+		return 0, nil, claimErr
+	}
+	releasedInflight = true
+	if relErr := releaseKey(inflightKey); relErr != nil {
+		reportDedupError(ctx, cfg, eventID, relErr)
+	}
+
+	return http.StatusOK, map[string]any{
+		"received": true,
+		"event_id": ev.ID,
+		"type":     ev.Type,
+	}, nil
+}
+
+func extractWebhookError(err error) (WebhookError, bool) {
+	var we WebhookError
+	if errors.As(err, &we) {
+		return we, true
+	}
+	var wePtr *WebhookError
+	if errors.As(err, &wePtr) && wePtr != nil {
+		return *wePtr, true
+	}
+	return WebhookError{}, false
+}
+
 // NewWebhookHandler creates a Laravel web.Handler for Stripe webhooks.
 func NewWebhookHandler(cfg Config, onEvent WebhookCallback) web.Handler {
+	cfg = cloneConfig(cfg)
 	if cfg.DedupStore == nil {
 		cfg.DedupStore = NewMemoryDedupStore()
 	}
@@ -547,8 +882,7 @@ func NewWebhookHandler(cfg Config, onEvent WebhookCallback) web.Handler {
 		}
 		status, payload, err := ProcessWebhookRequest(r.Context(), cfg, r.Request, onEvent)
 		if err != nil {
-			var we WebhookError
-			if errors.As(err, &we) {
+			if we, ok := extractWebhookError(err); ok {
 				res := web.JSON(map[string]any{"received": false, "error": we.Message}).
 					WithStatus(we.Code).
 					WithHeader("Cache-Control", "no-store")
@@ -567,6 +901,7 @@ func NewWebhookHandler(cfg Config, onEvent WebhookCallback) web.Handler {
 
 // NewHTTPWebhookHandler creates a standard net/http Handler for Stripe webhooks.
 func NewHTTPWebhookHandler(cfg Config, onEvent WebhookCallback) http.Handler {
+	cfg = cloneConfig(cfg)
 	if cfg.DedupStore == nil {
 		cfg.DedupStore = NewMemoryDedupStore()
 	}
@@ -582,8 +917,7 @@ func NewHTTPWebhookHandler(cfg Config, onEvent WebhookCallback) http.Handler {
 		}
 		status, payload, err := ProcessWebhookRequest(r.Context(), cfg, r, onEvent)
 		if err != nil {
-			var we WebhookError
-			if errors.As(err, &we) {
+			if we, ok := extractWebhookError(err); ok {
 				writeJSONResponse(w, we.Code, map[string]any{
 					"received": false,
 					"error":    we.Message,

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,10 +56,19 @@ type Config struct {
 	// WebhookDedupTTL sets how long verified event IDs are remembered by DedupStore.
 	// Defaults to DefaultWebhookDedupTTL (24h) and is clamped to at least 2*WebhookTolerance+1s.
 	WebhookDedupTTL time.Duration
+	// WebhookLeaseTTL sets the duration of the temporary processing lease held while
+	// OnWebhook executes. Defaults to min(EffectiveDedupTTL(), 5*time.Minute).
+	WebhookLeaseTTL time.Duration
+	// DedupNamespace optionally scopes deduplication keys to a logical webhook consumer
+	// so independent consumers sharing a DedupStore do not suppress each other's events.
+	DedupNamespace string
 	// DedupStore atomically deduplicates deliveries by ev.ID. Defaults to an in-memory
 	// store in NewWebhookHandler / NewHTTPWebhookHandler / Package.Register. Multi-replica
 	// deployments should provide a shared Redis or Postgres DedupStore.
 	DedupStore DedupStore
+	// OnDedupError is optionally invoked when deduplication lease renewal, completion,
+	// or cleanup encounters a storage error.
+	OnDedupError func(ctx context.Context, eventID string, err error)
 	// ExpectedLivemode optionally rejects webhooks whose event livemode does not match
 	// (e.g. set to new(true) in production to reject test-mode events).
 	ExpectedLivemode *bool
@@ -160,11 +170,35 @@ func (c Config) NormalizedWebhookPath() (string, error) {
 	return strings.TrimRight(p, "/"), nil
 }
 
+func (c Config) effectiveLeaseTTL() time.Duration {
+	dedupTTL := c.EffectiveDedupTTL()
+	lease := c.WebhookLeaseTTL
+	if lease <= 0 {
+		lease = min(dedupTTL, 5*time.Minute)
+	}
+	if lease > dedupTTL {
+		lease = dedupTTL
+	}
+	if lease <= 0 {
+		lease = time.Second
+	}
+	return lease
+}
+
 func (c Config) nowUTC() time.Time {
 	if c.Now != nil {
 		return c.Now().UTC()
 	}
 	return time.Now().UTC()
+}
+
+func cloneConfig(c Config) Config {
+	c.WebhookSecrets = slices.Clone(c.WebhookSecrets)
+	if c.ExpectedLivemode != nil {
+		v := *c.ExpectedLivemode
+		c.ExpectedLivemode = &v
+	}
+	return c
 }
 
 // Package is the Laravel for Go package wrapper for Stripe.
@@ -216,6 +250,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		WebhookPath:      env.String("STRIPE_WEBHOOK_PATH", DefaultWebhookPath),
 		WebhookTolerance: time.Duration(tolSecs) * time.Second,
 		WebhookDedupTTL:  time.Duration(dedupSecs) * time.Second,
+		DedupNamespace:   strings.TrimSpace(env.String("STRIPE_WEBHOOK_DEDUP_NAMESPACE", "")),
 		ExpectedLivemode: expectedLivemode,
 		APIVersion:       strings.TrimSpace(env.String("STRIPE_API_VERSION", "")),
 		APIBaseURL:       strings.TrimSpace(env.String("STRIPE_API_BASE_URL", "")),
@@ -242,14 +277,14 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		cfg.DedupStore = p.dedup
 	}
 
-	p.cfg = cfg
-	p.client = NewClient(cfg)
+	p.cfg = cloneConfig(cfg)
+	p.client = NewClient(p.cfg)
 
 	app.Services(p)
 	app.Services(p.client)
 
-	if cfg.OnWebhook != nil {
-		handler := p.WebhookHandler(cfg.OnWebhook)
+	if p.cfg.OnWebhook != nil {
+		handler := p.WebhookHandler(p.cfg.OnWebhook)
 		app.Bare(func(route *routing.Router, _ *config.Config) {
 			route.Post(webhookPath, handler).Name("stripe.webhook")
 		})
@@ -271,7 +306,7 @@ func ClientFrom(ctx context.Context) *Client {
 func (p *Package) Client() *Client { return p.client }
 
 // Config returns the active Stripe configuration snapshot.
-func (p *Package) Config() Config { return p.cfg }
+func (p *Package) Config() Config { return cloneConfig(p.cfg) }
 
 // WebhookHandler returns a Laravel web.Handler that verifies Stripe-Signature
 // headers, parses typed events, and invokes onEvent.

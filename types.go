@@ -257,12 +257,31 @@ func (s *CheckoutSession) ResolvedCustomerName() string {
 }
 
 // SubscriptionItem represents a line item attached to a Stripe Subscription.
+// On Stripe API 2025-03-31.basil and later, current_period_start and current_period_end
+// live on each subscription item rather than the parent subscription.
 type SubscriptionItem struct {
-	ID       string   `json:"id"`
-	Object   string   `json:"object"`
-	Price    *Price   `json:"price,omitempty"`
-	Quantity int64    `json:"quantity,omitempty"`
-	Metadata Metadata `json:"metadata,omitempty"`
+	ID                 string   `json:"id"`
+	Object             string   `json:"object"`
+	Price              *Price   `json:"price,omitempty"`
+	Quantity           int64    `json:"quantity,omitempty"`
+	CurrentPeriodStart *int64   `json:"current_period_start,omitempty"`
+	CurrentPeriodEnd   *int64   `json:"current_period_end,omitempty"`
+	Metadata           Metadata `json:"metadata,omitempty"`
+}
+
+// BillingPeriod returns the item's billing period start and end timestamps when present.
+func (si SubscriptionItem) BillingPeriod() (start, end int64, ok bool) {
+	if si.CurrentPeriodStart == nil || si.CurrentPeriodEnd == nil {
+		return 0, 0, false
+	}
+	return *si.CurrentPeriodStart, *si.CurrentPeriodEnd, true
+}
+
+// SubscriptionItemPeriod identifies a single subscription item's billing period.
+type SubscriptionItemPeriod struct {
+	ItemID string
+	Start  int64
+	End    int64
 }
 
 // PauseCollection represents Stripe's subscription pause_collection config.
@@ -305,6 +324,49 @@ func (s *Subscription) FirstProductID() string {
 	return ""
 }
 
+// ItemBillingPeriods returns all item-level billing periods present on the subscription.
+func (s *Subscription) ItemBillingPeriods() []SubscriptionItemPeriod {
+	if s == nil || s.Items == nil || len(s.Items.Data) == 0 {
+		return nil
+	}
+	var periods []SubscriptionItemPeriod
+	for _, item := range s.Items.Data {
+		if start, end, ok := item.BillingPeriod(); ok {
+			periods = append(periods, SubscriptionItemPeriod{
+				ItemID: item.ID,
+				Start:  start,
+				End:    end,
+			})
+		}
+	}
+	return periods
+}
+
+// ResolvedBillingPeriod returns the subscription's billing period.
+// It uses the legacy top-level CurrentPeriodStart/CurrentPeriodEnd when set; otherwise
+// it inspects item-level periods (Stripe API 2025-03-31.basil+) and succeeds only when
+// all items with billing periods share the same period. When items have differing periods,
+// ok is false and callers should inspect ItemBillingPeriods().
+func (s *Subscription) ResolvedBillingPeriod() (start, end int64, ok bool) {
+	if s == nil {
+		return 0, 0, false
+	}
+	if s.CurrentPeriodStart != 0 || s.CurrentPeriodEnd != 0 {
+		return s.CurrentPeriodStart, s.CurrentPeriodEnd, true
+	}
+	periods := s.ItemBillingPeriods()
+	if len(periods) == 0 {
+		return 0, 0, false
+	}
+	start, end = periods[0].Start, periods[0].End
+	for _, p := range periods[1:] {
+		if p.Start != start || p.End != end {
+			return 0, 0, false
+		}
+	}
+	return start, end, true
+}
+
 // InvoicePeriod represents the service period on an InvoiceLine.
 type InvoicePeriod struct {
 	Start int64 `json:"start"`
@@ -332,32 +394,122 @@ type InvoiceParent struct {
 	} `json:"subscription_details,omitempty"`
 }
 
+// InvoicePaymentReference identifies the underlying PaymentIntent or Charge on an InvoicePayment.
+type InvoicePaymentReference struct {
+	Type          string       `json:"type,omitempty"` // "payment_intent" | "charge"
+	PaymentIntent ExpandableID `json:"payment_intent,omitempty"`
+	Charge        ExpandableID `json:"charge,omitempty"`
+}
+
+// InvoicePayment represents a Stripe 2025-03-31.basil+ invoice_payment entry in Invoice.Payments.
+type InvoicePayment struct {
+	ID              string                   `json:"id"`
+	Object          string                   `json:"object,omitempty"`
+	AmountPaid      *int64                   `json:"amount_paid,omitempty"`
+	AmountRequested int64                    `json:"amount_requested,omitempty"`
+	Currency        string                   `json:"currency,omitempty"`
+	IsDefault       bool                     `json:"is_default,omitempty"`
+	Status          string                   `json:"status,omitempty"` // "open" | "paid" | "canceled"
+	Payment         *InvoicePaymentReference `json:"payment,omitempty"`
+}
+
 // Invoice represents a Stripe Invoice resource.
 type Invoice struct {
-	ID               string                     `json:"id"`
-	Object           string                     `json:"object"`
-	Number           string                     `json:"number,omitempty"`
-	Status           string                     `json:"status,omitempty"`
-	BillingReason    string                     `json:"billing_reason,omitempty"`
-	Customer         ExpandableID               `json:"customer,omitempty"`
-	CustomerEmail    string                     `json:"customer_email,omitempty"`
-	CustomerName     string                     `json:"customer_name,omitempty"`
-	Subscription     ExpandableID               `json:"subscription,omitempty"`
-	Parent           *InvoiceParent             `json:"parent,omitempty"`
-	PaymentIntent    ExpandableID               `json:"payment_intent,omitempty"`
-	Charge           ExpandableID               `json:"charge,omitempty"`
-	AmountDue        int64                      `json:"amount_due,omitempty"`
-	AmountPaid       int64                      `json:"amount_paid,omitempty"`
-	AmountRemaining  int64                      `json:"amount_remaining,omitempty"`
-	Total            int64                      `json:"total,omitempty"`
-	Currency         string                     `json:"currency,omitempty"`
-	Paid             bool                       `json:"paid,omitempty"`
-	HostedInvoiceURL string                     `json:"hosted_invoice_url,omitempty"`
-	InvoicePDF       string                     `json:"invoice_pdf,omitempty"`
-	Created          int64                      `json:"created,omitempty"`
-	Livemode         bool                       `json:"livemode,omitempty"`
-	Metadata         Metadata                   `json:"metadata,omitempty"`
-	Lines            *ListResponse[InvoiceLine] `json:"lines,omitempty"`
+	ID               string                        `json:"id"`
+	Object           string                        `json:"object"`
+	Number           string                        `json:"number,omitempty"`
+	Status           string                        `json:"status,omitempty"`
+	BillingReason    string                        `json:"billing_reason,omitempty"`
+	Customer         ExpandableID                  `json:"customer,omitempty"`
+	CustomerEmail    string                        `json:"customer_email,omitempty"`
+	CustomerName     string                        `json:"customer_name,omitempty"`
+	Subscription     ExpandableID                  `json:"subscription,omitempty"`
+	Parent           *InvoiceParent                `json:"parent,omitempty"`
+	PaymentIntent    ExpandableID                  `json:"payment_intent,omitempty"`
+	Charge           ExpandableID                  `json:"charge,omitempty"`
+	Payments         *ListResponse[InvoicePayment] `json:"payments,omitempty"`
+	AmountDue        int64                         `json:"amount_due,omitempty"`
+	AmountPaid       int64                         `json:"amount_paid,omitempty"`
+	AmountRemaining  int64                         `json:"amount_remaining,omitempty"`
+	Total            int64                         `json:"total,omitempty"`
+	Currency         string                        `json:"currency,omitempty"`
+	Paid             bool                          `json:"paid,omitempty"`
+	HostedInvoiceURL string                        `json:"hosted_invoice_url,omitempty"`
+	InvoicePDF       string                        `json:"invoice_pdf,omitempty"`
+	Created          int64                         `json:"created,omitempty"`
+	Livemode         bool                          `json:"livemode,omitempty"`
+	Metadata         Metadata                      `json:"metadata,omitempty"`
+	Lines            *ListResponse[InvoiceLine]    `json:"lines,omitempty"`
+}
+
+// IsPaid reports whether the invoice is paid, supporting both modern Stripe API versions
+// (where Status == "paid" and the legacy paid field is removed) and legacy responses.
+func (inv *Invoice) IsPaid() bool {
+	if inv == nil {
+		return false
+	}
+	if st := strings.TrimSpace(inv.Status); st != "" {
+		return strings.EqualFold(st, "paid")
+	}
+	return inv.Paid
+}
+
+// PaymentIntentIDs returns all unique PaymentIntent IDs associated with the invoice,
+// checking both the legacy payment_intent field and the modern payments collection.
+func (inv *Invoice) PaymentIntentIDs() []string {
+	if inv == nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	add(inv.PaymentIntent.ID)
+	if inv.Payments != nil {
+		for _, p := range inv.Payments.Data {
+			if p.Payment != nil {
+				add(p.Payment.PaymentIntent.ID)
+			}
+		}
+	}
+	return out
+}
+
+// ChargeIDs returns all unique Charge IDs associated with the invoice,
+// checking both the legacy charge field and the modern payments collection.
+func (inv *Invoice) ChargeIDs() []string {
+	if inv == nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	add(inv.Charge.ID)
+	if inv.Payments != nil {
+		for _, p := range inv.Payments.Data {
+			if p.Payment != nil {
+				add(p.Payment.Charge.ID)
+			}
+		}
+	}
+	return out
 }
 
 // ResolvedSubscriptionID returns the subscription ID from either top-level

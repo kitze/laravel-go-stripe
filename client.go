@@ -1,6 +1,7 @@
 package stripe
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -74,19 +75,28 @@ var (
 // IsNotFound reports whether err is a Stripe 404 resource_missing error.
 func IsNotFound(err error) bool {
 	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound
+	return errors.As(err, &apiErr) && apiErr != nil && apiErr.Status == http.StatusNotFound && apiErr.Code == "resource_missing"
 }
 
-// IsRateLimited reports whether err is a Stripe 429 rate_limit error.
+// IsRateLimited reports whether err is a Stripe 429 rate_limit error (excluding lock_timeout).
 func IsRateLimited(err error) bool {
 	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.Status == http.StatusTooManyRequests
+	if !errors.As(err, &apiErr) || apiErr == nil || apiErr.Status != http.StatusTooManyRequests {
+		return false
+	}
+	return apiErr.Code == "rate_limit" || (apiErr.Code == "" && apiErr.Type == "rate_limit_error")
+}
+
+// IsLockTimeout reports whether err is a Stripe 429 lock_timeout error.
+func IsLockTimeout(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr != nil && apiErr.Status == http.StatusTooManyRequests && apiErr.Code == "lock_timeout"
 }
 
 // IsCardError reports whether err is a Stripe card_error.
 func IsCardError(err error) bool {
 	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.Type == "card_error"
+	return errors.As(err, &apiErr) && apiErr != nil && apiErr.Type == "card_error"
 }
 
 // RequestOption customizes an individual Stripe API request.
@@ -127,6 +137,7 @@ type Client struct {
 
 // NewClient constructs a Stripe v1 REST client.
 func NewClient(cfg Config) *Client {
+	cfg = cloneConfig(cfg)
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: 15 * time.Second}
@@ -135,7 +146,7 @@ func NewClient(cfg Config) *Client {
 }
 
 // Config returns the client's configuration snapshot.
-func (c *Client) Config() Config { return c.cfg }
+func (c *Client) Config() Config { return cloneConfig(c.cfg) }
 
 // IsEnabled reports whether the Stripe client is enabled.
 func (c *Client) IsEnabled() bool { return !c.cfg.Disabled }
@@ -161,13 +172,18 @@ func (c *Client) ValidateCredentials(ctx context.Context) bool {
 
 // CheckoutLineItemParams defines a line item when creating a Checkout Session.
 type CheckoutLineItemParams struct {
-	Price    string
+	Price string
+	// Quantity defaults to 1 when 0 and OmitQuantity is false. Negative values are rejected.
 	Quantity int64
+	// OmitQuantity omits the quantity form field (required for Stripe metered recurring prices).
+	OmitQuantity bool
 }
 
 // CreateCheckoutSessionParams configures POST /v1/checkout/sessions.
 type CreateCheckoutSessionParams struct {
 	Mode                  string // "payment" | "subscription" | "setup"
+	Currency              string
+	PaymentMethodTypes    []string
 	SuccessURL            string
 	CancelURL             string
 	Customer              string
@@ -200,8 +216,23 @@ func (c *Client) CreateCheckoutSession(ctx context.Context, params CreateCheckou
 	if len(params.LineItems) == 0 && mode != "setup" {
 		return nil, &APIError{Operation: "create_checkout_session", Status: http.StatusUnprocessableEntity, Message: "line_items must contain at least one item"}
 	}
+	var pmTypes []string
+	for _, pm := range params.PaymentMethodTypes {
+		if trimmed := strings.TrimSpace(pm); trimmed != "" {
+			pmTypes = append(pmTypes, trimmed)
+		}
+	}
+	currency := strings.ToLower(strings.TrimSpace(params.Currency))
+	if mode == "setup" && currency == "" && len(pmTypes) == 0 {
+		return nil, &APIError{Operation: "create_checkout_session", Status: http.StatusUnprocessableEntity, Message: "setup mode requires currency or payment_method_types"}
+	}
+
 	form := url.Values{}
 	form.Set("mode", mode)
+	setIfNonEmpty(form, "currency", currency)
+	for i, pm := range pmTypes {
+		form.Set(fmt.Sprintf("payment_method_types[%d]", i), pm)
+	}
 	form.Set("success_url", strings.TrimSpace(params.SuccessURL))
 	setIfNonEmpty(form, "cancel_url", params.CancelURL)
 	setIfNonEmpty(form, "customer", params.Customer)
@@ -214,13 +245,21 @@ func (c *Client) CreateCheckoutSession(ctx context.Context, params CreateCheckou
 		if strings.TrimSpace(item.Price) == "" {
 			return nil, &APIError{Operation: "create_checkout_session", Status: http.StatusUnprocessableEntity, Message: "line_items price is required"}
 		}
-		qty := item.Quantity
-		if qty <= 0 {
-			qty = 1
+		if item.Quantity < 0 {
+			return nil, &APIError{Operation: "create_checkout_session", Status: http.StatusUnprocessableEntity, Message: "line_items quantity must not be negative"}
+		}
+		if item.OmitQuantity && item.Quantity > 0 {
+			return nil, &APIError{Operation: "create_checkout_session", Status: http.StatusUnprocessableEntity, Message: "line_items cannot specify both quantity and OmitQuantity"}
 		}
 		prefix := fmt.Sprintf("line_items[%d]", i)
 		form.Set(prefix+"[price]", strings.TrimSpace(item.Price))
-		form.Set(prefix+"[quantity]", strconv.FormatInt(qty, 10))
+		if !item.OmitQuantity {
+			qty := item.Quantity
+			if qty == 0 {
+				qty = 1
+			}
+			form.Set(prefix+"[quantity]", strconv.FormatInt(qty, 10))
+		}
 	}
 	for i, disc := range params.Discounts {
 		prefix := fmt.Sprintf("discounts[%d]", i)
@@ -273,7 +312,9 @@ func (c *Client) ListCheckoutSessions(ctx context.Context, params ListCheckoutSe
 	setIfNonEmpty(query, "payment_intent", params.PaymentIntent)
 	setIfNonEmpty(query, "subscription", params.Subscription)
 	setIfNonEmpty(query, "customer", params.Customer)
-	encodePagination(query, params.Limit, params.StartingAfter, params.EndingBefore)
+	if err := encodePagination("list_checkout_sessions", query, params.Limit, params.StartingAfter, params.EndingBefore); err != nil {
+		return nil, err
+	}
 	encodeExpand(query, params.Expand)
 
 	var out ListResponse[CheckoutSession]
@@ -298,7 +339,9 @@ func (c *Client) ListCheckoutSessionLineItems(ctx context.Context, sessionID str
 		return nil, err
 	}
 	query := url.Values{}
-	encodePagination(query, params.Limit, params.StartingAfter, params.EndingBefore)
+	if err := encodePagination("list_checkout_session_line_items", query, params.Limit, params.StartingAfter, params.EndingBefore); err != nil {
+		return nil, err
+	}
 	encodeExpand(query, params.Expand)
 
 	var out ListResponse[LineItem]
@@ -357,7 +400,9 @@ func (c *Client) ListSubscriptions(ctx context.Context, params ListSubscriptions
 	setIfNonEmpty(query, "customer", params.Customer)
 	setIfNonEmpty(query, "price", params.Price)
 	setIfNonEmpty(query, "status", params.Status)
-	encodePagination(query, params.Limit, params.StartingAfter, params.EndingBefore)
+	if err := encodePagination("list_subscriptions", query, params.Limit, params.StartingAfter, params.EndingBefore); err != nil {
+		return nil, err
+	}
 	encodeExpand(query, params.Expand)
 
 	var out ListResponse[Subscription]
@@ -375,16 +420,27 @@ type UpdateSubscriptionItemParams struct {
 	Deleted  bool
 }
 
+// SubscriptionDiscountParams configures an entry in Subscription.Discounts.
+type SubscriptionDiscountParams struct {
+	Coupon        string
+	PromotionCode string
+	Discount      string // Existing discount ID (di_...) to retain
+}
+
 // UpdateSubscriptionParams configures POST /v1/subscriptions/{id}.
 type UpdateSubscriptionParams struct {
 	CancelAtPeriodEnd *bool
 	ProrationBehavior string
 	TrialEnd          string // Unix timestamp or "now"
-	Coupon            string
-	DefaultPayment    string
-	Items             []UpdateSubscriptionItemParams
-	Metadata          Metadata
-	Expand            []string
+	// Coupon is the legacy top-level Stripe coupon parameter for older API versions.
+	// Prefer Discounts / ClearDiscounts on modern Stripe API versions.
+	Coupon         string
+	Discounts      []SubscriptionDiscountParams
+	ClearDiscounts bool
+	DefaultPayment string
+	Items          []UpdateSubscriptionItemParams
+	Metadata       Metadata
+	Expand         []string
 }
 
 // UpdateSubscription updates an existing Subscription (POST /v1/subscriptions/{id}).
@@ -393,13 +449,31 @@ func (c *Client) UpdateSubscription(ctx context.Context, subscriptionID string, 
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(params.Coupon) != "" && (len(params.Discounts) > 0 || params.ClearDiscounts) {
+		return nil, &APIError{Operation: "update_subscription", Status: http.StatusUnprocessableEntity, Message: "cannot combine legacy coupon with discounts or clear_discounts"}
+	}
+	if params.ClearDiscounts && len(params.Discounts) > 0 {
+		return nil, &APIError{Operation: "update_subscription", Status: http.StatusUnprocessableEntity, Message: "cannot specify both clear_discounts and discounts"}
+	}
+
 	form := url.Values{}
 	if params.CancelAtPeriodEnd != nil {
 		form.Set("cancel_at_period_end", strconv.FormatBool(*params.CancelAtPeriodEnd))
 	}
 	setIfNonEmpty(form, "proration_behavior", params.ProrationBehavior)
 	setIfNonEmpty(form, "trial_end", params.TrialEnd)
-	setIfNonEmpty(form, "coupon", params.Coupon)
+	if params.ClearDiscounts {
+		form.Set("discounts", "")
+	} else if len(params.Discounts) > 0 {
+		for i, disc := range params.Discounts {
+			prefix := fmt.Sprintf("discounts[%d]", i)
+			setIfNonEmpty(form, prefix+"[coupon]", disc.Coupon)
+			setIfNonEmpty(form, prefix+"[promotion_code]", disc.PromotionCode)
+			setIfNonEmpty(form, prefix+"[discount]", disc.Discount)
+		}
+	} else {
+		setIfNonEmpty(form, "coupon", params.Coupon)
+	}
 	setIfNonEmpty(form, "default_payment_method", params.DefaultPayment)
 	for i, item := range params.Items {
 		prefix := fmt.Sprintf("items[%d]", i)
@@ -562,7 +636,9 @@ func (c *Client) ListRefunds(ctx context.Context, params ListRefundsParams, opts
 	if params.CreatedLte != nil {
 		query.Set("created[lte]", strconv.FormatInt(*params.CreatedLte, 10))
 	}
-	encodePagination(query, params.Limit, params.StartingAfter, params.EndingBefore)
+	if err := encodePagination("list_refunds", query, params.Limit, params.StartingAfter, params.EndingBefore); err != nil {
+		return nil, err
+	}
 	encodeExpand(query, params.Expand)
 
 	var out ListResponse[Refund]
@@ -604,7 +680,9 @@ func (c *Client) ListDisputes(ctx context.Context, params ListDisputesParams, op
 	query := url.Values{}
 	setIfNonEmpty(query, "charge", params.Charge)
 	setIfNonEmpty(query, "payment_intent", params.PaymentIntent)
-	encodePagination(query, params.Limit, params.StartingAfter, params.EndingBefore)
+	if err := encodePagination("list_disputes", query, params.Limit, params.StartingAfter, params.EndingBefore); err != nil {
+		return nil, err
+	}
 	encodeExpand(query, params.Expand)
 
 	var out ListResponse[Dispute]
@@ -693,7 +771,9 @@ func (c *Client) ListProducts(ctx context.Context, params ListProductsParams, op
 			query.Add("ids[]", trimmed)
 		}
 	}
-	encodePagination(query, params.Limit, params.StartingAfter, params.EndingBefore)
+	if err := encodePagination("list_products", query, params.Limit, params.StartingAfter, params.EndingBefore); err != nil {
+		return nil, err
+	}
 	encodeExpand(query, params.Expand)
 
 	var out ListResponse[Product]
@@ -705,11 +785,18 @@ func (c *Client) ListProducts(ctx context.Context, params ListProductsParams, op
 
 // ListAllProducts auto-paginates GET /v1/products using starting_after until exhausted.
 func (c *Client) ListAllProducts(ctx context.Context, params ListProductsParams, opts ...RequestOption) ([]Product, error) {
+	if strings.TrimSpace(params.EndingBefore) != "" {
+		return nil, &APIError{Operation: "list_all_products", Status: http.StatusUnprocessableEntity, Message: "ending_before is not supported in forward auto-pagination"}
+	}
 	if params.Limit <= 0 {
 		params.Limit = 100
 	}
 	var all []Product
-	cursor := params.StartingAfter
+	cursor := strings.TrimSpace(params.StartingAfter)
+	seen := make(map[string]bool)
+	if cursor != "" {
+		seen[cursor] = true
+	}
 	for {
 		params.StartingAfter = cursor
 		page, err := c.ListProducts(ctx, params, opts...)
@@ -717,13 +804,17 @@ func (c *Client) ListAllProducts(ctx context.Context, params ListProductsParams,
 			return nil, err
 		}
 		all = append(all, page.Data...)
-		if !page.HasMore || len(page.Data) == 0 {
+		if !page.HasMore {
 			break
 		}
-		next := page.Data[len(page.Data)-1].ID
-		if next == "" || next == cursor {
-			break
+		if len(page.Data) == 0 {
+			return nil, &APIError{Operation: "list_all_products", Status: http.StatusBadGateway, Message: "Stripe pagination returned empty page with has_more=true"}
 		}
+		next := strings.TrimSpace(page.Data[len(page.Data)-1].ID)
+		if next == "" || seen[next] {
+			return nil, &APIError{Operation: "list_all_products", Status: http.StatusBadGateway, Message: "Stripe pagination returned invalid or repeated cursor"}
+		}
+		seen[next] = true
 		cursor = next
 	}
 	return all, nil
@@ -765,7 +856,9 @@ func (c *Client) ListPrices(ctx context.Context, params ListPricesParams, opts .
 	setIfNonEmpty(query, "product", params.Product)
 	setIfNonEmpty(query, "currency", strings.ToLower(strings.TrimSpace(params.Currency)))
 	setIfNonEmpty(query, "type", params.Type)
-	encodePagination(query, params.Limit, params.StartingAfter, params.EndingBefore)
+	if err := encodePagination("list_prices", query, params.Limit, params.StartingAfter, params.EndingBefore); err != nil {
+		return nil, err
+	}
 	encodeExpand(query, params.Expand)
 
 	var out ListResponse[Price]
@@ -777,11 +870,18 @@ func (c *Client) ListPrices(ctx context.Context, params ListPricesParams, opts .
 
 // ListAllPrices auto-paginates GET /v1/prices using starting_after until exhausted.
 func (c *Client) ListAllPrices(ctx context.Context, params ListPricesParams, opts ...RequestOption) ([]Price, error) {
+	if strings.TrimSpace(params.EndingBefore) != "" {
+		return nil, &APIError{Operation: "list_all_prices", Status: http.StatusUnprocessableEntity, Message: "ending_before is not supported in forward auto-pagination"}
+	}
 	if params.Limit <= 0 {
 		params.Limit = 100
 	}
 	var all []Price
-	cursor := params.StartingAfter
+	cursor := strings.TrimSpace(params.StartingAfter)
+	seen := make(map[string]bool)
+	if cursor != "" {
+		seen[cursor] = true
+	}
 	for {
 		params.StartingAfter = cursor
 		page, err := c.ListPrices(ctx, params, opts...)
@@ -789,13 +889,17 @@ func (c *Client) ListAllPrices(ctx context.Context, params ListPricesParams, opt
 			return nil, err
 		}
 		all = append(all, page.Data...)
-		if !page.HasMore || len(page.Data) == 0 {
+		if !page.HasMore {
 			break
 		}
-		next := page.Data[len(page.Data)-1].ID
-		if next == "" || next == cursor {
-			break
+		if len(page.Data) == 0 {
+			return nil, &APIError{Operation: "list_all_prices", Status: http.StatusBadGateway, Message: "Stripe pagination returned empty page with has_more=true"}
 		}
+		next := strings.TrimSpace(page.Data[len(page.Data)-1].ID)
+		if next == "" || seen[next] {
+			return nil, &APIError{Operation: "list_all_prices", Status: http.StatusBadGateway, Message: "Stripe pagination returned invalid or repeated cursor"}
+		}
+		seen[next] = true
 		cursor = next
 	}
 	return all, nil
@@ -898,7 +1002,9 @@ type ListCustomersParams struct {
 func (c *Client) ListCustomers(ctx context.Context, params ListCustomersParams, opts ...RequestOption) (*ListResponse[Customer], error) {
 	query := url.Values{}
 	setIfNonEmpty(query, "email", params.Email)
-	encodePagination(query, params.Limit, params.StartingAfter, params.EndingBefore)
+	if err := encodePagination("list_customers", query, params.Limit, params.StartingAfter, params.EndingBefore); err != nil {
+		return nil, err
+	}
 	encodeExpand(query, params.Expand)
 
 	var out ListResponse[Customer]
@@ -948,7 +1054,9 @@ func (c *Client) ListCharges(ctx context.Context, params ListChargesParams, opts
 	if params.CreatedLte != nil {
 		query.Set("created[lte]", strconv.FormatInt(*params.CreatedLte, 10))
 	}
-	encodePagination(query, params.Limit, params.StartingAfter, params.EndingBefore)
+	if err := encodePagination("list_charges", query, params.Limit, params.StartingAfter, params.EndingBefore); err != nil {
+		return nil, err
+	}
 	encodeExpand(query, params.Expand)
 
 	var out ListResponse[Charge]
@@ -1040,17 +1148,34 @@ func (c *Client) do(
 	}
 	defer resp.Body.Close()
 
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
 	if err != nil {
 		return &APIError{Operation: operation, Status: http.StatusBadGateway, Message: err.Error(), Err: err}
+	}
+	if int64(len(rawBody)) > maxAPIResponseBytes {
+		return &APIError{
+			Operation: operation,
+			Status:    http.StatusBadGateway,
+			Message:   "Stripe response exceeds maximum allowed size",
+			RequestID: resp.Header.Get("Request-Id"),
+		}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return parseStripeError(operation, resp.StatusCode, resp.Header, rawBody)
 	}
 
-	if dst != nil && len(rawBody) > 0 {
-		if err := json.Unmarshal(rawBody, dst); err != nil {
+	if dst != nil {
+		trimmed := bytes.TrimSpace(rawBody)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+			return &APIError{
+				Operation: operation,
+				Status:    http.StatusBadGateway,
+				Message:   "Stripe returned an empty or invalid response body",
+				RequestID: resp.Header.Get("Request-Id"),
+			}
+		}
+		if err := json.Unmarshal(trimmed, dst); err != nil {
 			return &APIError{
 				Operation: operation,
 				Status:    http.StatusBadGateway,
@@ -1058,6 +1183,100 @@ func (c *Client) do(
 				RequestID: resp.Header.Get("Request-Id"),
 				Err:       err,
 			}
+		}
+		if err := validateDecodedResponse(dst); err != nil {
+			return &APIError{
+				Operation: operation,
+				Status:    http.StatusBadGateway,
+				Message:   err.Error(),
+				RequestID: resp.Header.Get("Request-Id"),
+			}
+		}
+	}
+	return nil
+}
+
+func validateDecodedResponse(dst any) error {
+	switch v := dst.(type) {
+	case *Account:
+		if strings.TrimSpace(v.ID) == "" {
+			return errors.New("Stripe account response missing id")
+		}
+	case *CheckoutSession:
+		if strings.TrimSpace(v.ID) == "" {
+			return errors.New("Stripe checkout session response missing id")
+		}
+	case *Subscription:
+		if strings.TrimSpace(v.ID) == "" {
+			return errors.New("Stripe subscription response missing id")
+		}
+	case *CustomerPortalSession:
+		if strings.TrimSpace(v.ID) == "" {
+			return errors.New("Stripe billing portal session response missing id")
+		}
+	case *Refund:
+		if strings.TrimSpace(v.ID) == "" {
+			return errors.New("Stripe refund response missing id")
+		}
+	case *Dispute:
+		if strings.TrimSpace(v.ID) == "" {
+			return errors.New("Stripe dispute response missing id")
+		}
+	case *Product:
+		if strings.TrimSpace(v.ID) == "" {
+			return errors.New("Stripe product response missing id")
+		}
+	case *Price:
+		if strings.TrimSpace(v.ID) == "" {
+			return errors.New("Stripe price response missing id")
+		}
+	case *Customer:
+		if strings.TrimSpace(v.ID) == "" {
+			return errors.New("Stripe customer response missing id")
+		}
+	case *Charge:
+		if strings.TrimSpace(v.ID) == "" {
+			return errors.New("Stripe charge response missing id")
+		}
+	case *PaymentIntent:
+		if strings.TrimSpace(v.ID) == "" {
+			return errors.New("Stripe payment_intent response missing id")
+		}
+	case *ListResponse[CheckoutSession]:
+		if v.Object != "list" && v.Data == nil {
+			return errors.New("Stripe list response missing object/data")
+		}
+	case *ListResponse[LineItem]:
+		if v.Object != "list" && v.Data == nil {
+			return errors.New("Stripe list response missing object/data")
+		}
+	case *ListResponse[Subscription]:
+		if v.Object != "list" && v.Data == nil {
+			return errors.New("Stripe list response missing object/data")
+		}
+	case *ListResponse[Refund]:
+		if v.Object != "list" && v.Data == nil {
+			return errors.New("Stripe list response missing object/data")
+		}
+	case *ListResponse[Dispute]:
+		if v.Object != "list" && v.Data == nil {
+			return errors.New("Stripe list response missing object/data")
+		}
+	case *ListResponse[Product]:
+		if v.Object != "list" && v.Data == nil {
+			return errors.New("Stripe list response missing object/data")
+		}
+	case *ListResponse[Price]:
+		if v.Object != "list" && v.Data == nil {
+			return errors.New("Stripe list response missing object/data")
+		}
+	case *ListResponse[Customer]:
+		if v.Object != "list" && v.Data == nil {
+			return errors.New("Stripe list response missing object/data")
+		}
+	case *ListResponse[Charge]:
+		if v.Object != "list" && v.Data == nil {
+			return errors.New("Stripe list response missing object/data")
 		}
 	}
 	return nil
@@ -1116,12 +1335,22 @@ func setIfNonEmpty(v url.Values, key, val string) {
 	}
 }
 
-func encodePagination(v url.Values, limit int, startingAfter, endingBefore string) {
+func encodePagination(operation string, v url.Values, limit int, startingAfter, endingBefore string) error {
+	sa := strings.TrimSpace(startingAfter)
+	eb := strings.TrimSpace(endingBefore)
+	if sa != "" && eb != "" {
+		return &APIError{
+			Operation: operation,
+			Status:    http.StatusUnprocessableEntity,
+			Message:   "starting_after and ending_before are mutually exclusive",
+		}
+	}
 	if limit > 0 {
 		v.Set("limit", strconv.Itoa(limit))
 	}
-	setIfNonEmpty(v, "starting_after", startingAfter)
-	setIfNonEmpty(v, "ending_before", endingBefore)
+	setIfNonEmpty(v, "starting_after", sa)
+	setIfNonEmpty(v, "ending_before", eb)
+	return nil
 }
 
 func encodeExpand(v url.Values, expand []string) {
